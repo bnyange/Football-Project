@@ -96,7 +96,8 @@ def main():
     parser.add_argument("--odds", nargs=3, type=float, default=None, help="Optional pre-match market prices (Home Draw Away), used only as market-implied probability features")
     parser.add_argument("--date", default=None, help="Match date in YYYY-MM-DD (default: today)")
     parser.add_argument("--referee", default="Unknown", help="Referee name if known")
-    parser.add_argument("--fetch-live", action="store_true", help="Download latest fixtures from football-data.co.uk")
+    parser.add_argument("--fetch-live", action="store_true", help="Download latest fixtures AND current-season results from football-data.co.uk")
+    parser.add_argument("--update-results", action="store_true", help="Refresh current-season results from football-data.co.uk before predicting")
     parser.add_argument("--injuries-file", default=f"{CLUB_DATA_DIR}/injuries.csv")
     parser.add_argument("--history-file", default=None)
     parser.add_argument("--limit", type=int, default=100, help="Max fixtures to show")
@@ -105,6 +106,12 @@ def main():
     if args.model is None:
         args.model = "models/club/model.pkl"
     history_file = args.history_file or f"{CLUB_DATA_DIR}/matches.csv"
+
+    # Refresh results first so team form/ratings/league tables include the
+    # latest matches (they otherwise freeze at the last manual refresh).
+    if args.fetch_live or args.update_results:
+        from scripts.update_results import update_results
+        update_results()
 
     if args.fetch_live:
         args.fixtures = fetch_live_fixtures()
