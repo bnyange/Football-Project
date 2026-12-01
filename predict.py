@@ -1,0 +1,286 @@
+from __future__ import annotations
+import argparse
+import os
+import glob
+import pandas as pd
+import numpy as np
+from datetime import datetime
+from scipy.stats import poisson
+from football_predictor.data import (
+    load_dataset, build_fixture_examples, build_examples,
+    load_injury_impact, load_player_impact_deltas,
+    load_all_competitions_calendar,
+    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR,
+)
+from football_predictor.model import FootballModel
+
+def load_ss_rating_map() -> dict:
+    ss_map = {}
+    path = f"{CLUB_DATA_DIR}/sofascore_ratings.csv"
+    if os.path.exists(path):
+        df = pd.read_csv(path)
+        for _, r in df.iterrows():
+            ss_map[f"{r['date']}_{r['home_team']}"] = (r['home_rating'], r['away_rating'])
+    return ss_map
+
+def load_xg_map() -> dict:
+    xg_map = {}
+    path = f"{CLUB_DATA_DIR}/historical_xg.csv"
+    if os.path.exists(path):
+        import pandas as pd
+        df = pd.read_csv(path)
+        for _, r in df.iterrows(): 
+            xg_map[f"{r['Date']}_{r['Team']}"] = {
+                "xg_for": r["xG_For"], "xg_ag": r["xG_Against"],
+                "deep_for": r["Deep_For"], "deep_ag": r["Deep_Against"],
+                "ppda": r["PPDA"], "opp_ppda": r["Opp_PPDA"]
+            }
+    return xg_map
+
+def load_history_and_state(
+    injuries_file: str | None,
+    cutoff_date: datetime,
+    history_file: str = "data/club/matches.csv",
+):
+    injury_map = load_injury_impact(injuries_file) if injuries_file else {}
+    impact_map = load_player_impact_deltas()
+    all_comp_calendar = load_all_competitions_calendar(history_file)
+    ss_map = load_ss_rating_map()
+    xg_map = load_xg_map()
+
+    # All-Competition Aware history building
+    history_matches = []
+    if os.path.exists(f"{CLUB_DATA_DIR}/matches.csv"):
+        from football_predictor.data import load_fbref_matches
+        history_matches = load_fbref_matches(f"{CLUB_DATA_DIR}/matches.csv")
+
+    league_matches = []
+    league_files = glob.glob(f"{CLUB_DATA_DIR}/top5/**/*.csv", recursive=True)
+    for path in league_files:
+        league_matches.extend(load_dataset(path))
+    
+    all_matches_map = {}
+    for m in history_matches + league_matches:
+        # Honest Mode: Only include matches that happened BEFORE our first fixture
+        if m.date < cutoff_date:
+            all_matches_map[f"{m.date.strftime('%Y-%m-%d')}_{m.home_team}"] = m
+    
+    all_matches = sorted(list(all_matches_map.values()), key=lambda match: match.date)
+    print(f"📊 Building pre-match history from {len(all_matches)} historical results...")
+    _, state = build_examples(all_matches, xg_data=xg_map, ss_ratings=ss_map, injury_data=injury_map, impact_data=impact_map, all_comp_calendar=all_comp_calendar)
+    return state, injury_map, impact_map, all_comp_calendar
+
+def poisson_probability(k: int, lamb: float) -> float:
+    return poisson.pmf(k, lamb)
+
+def get_score_matrix(home_expectancy: float, away_expectancy: float, max_goals: int = 6):
+    matrix = np.zeros((max_goals + 1, max_goals + 1))
+    for h in range(max_goals + 1):
+        for a in range(max_goals + 1):
+            prob = poisson_probability(h, home_expectancy) * poisson_probability(a, away_expectancy)
+            matrix[h, a] = prob
+    return matrix
+
+def fetch_live_fixtures(dest_path: str = f"{CLUB_DATA_DIR}/fixtures_live.csv") -> str:
+    import urllib.request
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    url = "https://football-data.co.uk/fixtures.csv"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    req = urllib.request.Request(url, headers=headers)
+    print(f"📥 Downloading latest live fixtures from {url}...")
+    with urllib.request.urlopen(req) as resp, open(dest_path, "wb") as f:
+        f.write(resp.read())
+    print(f"✅ Saved live fixtures to {dest_path}")
+    return dest_path
+
+def main():
+    parser = argparse.ArgumentParser(description="Predict football match outcomes, goal markets and likely scorelines.")
+    parser.add_argument("--model", default=None, help="Path to saved model.pkl (default: models/club/model.pkl)")
+    parser.add_argument("--fixtures", default=None, help="Path to fixtures CSV (default: data/club/fixtures.csv)")
+    parser.add_argument("--match", default=None, help="Predict a single match, e.g. 'Arsenal vs Chelsea'")
+    parser.add_argument("--home", default=None, help="Home team name for single match")
+    parser.add_argument("--away", default=None, help="Away team name for single match")
+    parser.add_argument("--league", "--div", dest="league", default=None, help="League code (e.g. E0, SP1, D1, I1, F1)")
+    parser.add_argument("--odds", nargs=3, type=float, default=None, help="Optional pre-match market prices (Home Draw Away), used only as market-implied probability features")
+    parser.add_argument("--date", default=None, help="Match date in YYYY-MM-DD (default: today)")
+    parser.add_argument("--referee", default="Unknown", help="Referee name if known")
+    parser.add_argument("--fetch-live", action="store_true", help="Download latest fixtures from football-data.co.uk")
+    parser.add_argument("--injuries-file", default=f"{CLUB_DATA_DIR}/injuries.csv")
+    parser.add_argument("--history-file", default=None)
+    parser.add_argument("--limit", type=int, default=100, help="Max fixtures to show")
+    args = parser.parse_args()
+
+    if args.model is None:
+        args.model = "models/club/model.pkl"
+    history_file = args.history_file or f"{CLUB_DATA_DIR}/matches.csv"
+
+    if args.fetch_live:
+        args.fixtures = fetch_live_fixtures()
+    elif args.fixtures is None and not (args.match or (args.home and args.away)):
+        args.fixtures = f"{CLUB_DATA_DIR}/fixtures.csv"
+
+    single_match_mode = bool(args.match or (args.home and args.away))
+
+    if single_match_mode:
+        if args.match:
+            parts = [p.strip() for p in args.match.replace(" - ", " vs ").split(" vs ")]
+            if len(parts) != 2:
+                print("❌ Error: --match format should be 'HomeTeam vs AwayTeam'")
+                return
+            home_t, away_t = parts[0], parts[1]
+        else:
+            home_t, away_t = args.home, args.away
+
+        from football_predictor.data import canonical_team_name, MatchRow
+        match_date = datetime.strptime(args.date, "%Y-%m-%d") if args.date else datetime.now()
+        h_odds, d_odds, a_odds = (args.odds if args.odds and len(args.odds) == 3 else (2.0, 3.2, 3.5))
+
+        # Auto-detect league from known team names if not provided
+        league_code = args.league
+        if not league_code:
+            league_code = "E0"
+            h_clean = canonical_team_name(home_t).lower()
+            for cand_code, clubs in [
+                ("SP1", ["real madrid", "barcelona", "ath madrid", "sevilla", "betis", "sociedad", "valencia", "villarreal", "athletic"]),
+                ("D1", ["bayern munich", "dortmund", "leverkusen", "rb leipzig", "stuttgart", "frankfurt", "wolfsburg", "gladbach"]),
+                ("I1", ["inter", "milan", "juventus", "napoli", "roma", "lazio", "atalanta", "fiorentina", "torino"]),
+                ("F1", ["paris sg", "psg", "marseille", "monaco", "lyon", "lille", "lens", "rennes", "nice"]),
+                ("E0", ["arsenal", "chelsea", "liverpool", "man city", "man united", "tottenham", "newcastle", "aston villa"]),
+            ]:
+                if any(c in h_clean for c in clubs):
+                    league_code = cand_code
+                    break
+
+        fixtures = [
+            MatchRow(
+                date=match_date,
+                home_team=canonical_team_name(home_t),
+                away_team=canonical_team_name(away_t),
+                home_goals=0,
+                away_goals=0,
+                result="",
+                home_odds=float(h_odds),
+                draw_odds=float(d_odds),
+                away_odds=float(a_odds),
+                home_sot=0,
+                away_sot=0,
+                league_code=league_code,
+                referee=args.referee or "Unknown",
+            )
+        ]
+    else:
+        if not os.path.exists(args.fixtures):
+            print(f"fixture file not found: {args.fixtures}")
+            return
+        fixtures = load_dataset(args.fixtures, default_league_code="E0")
+        if not fixtures:
+            print("no valid fixtures found in the fixture file")
+            return
+
+    model = FootballModel.load(args.model)
+
+    # Find earliest fixture date to prevent data leakage
+    min_fixture_date = min(f.date for f in fixtures)
+    state, injury_map, impact_map, all_comp_calendar = load_history_and_state(
+        args.injuries_file if os.path.exists(args.injuries_file) else None,
+        cutoff_date=min_fixture_date,
+        history_file=history_file,
+    )
+
+    fixture_examples = build_fixture_examples(fixtures, state, injury_data=injury_map, impact_data=impact_map, all_comp_calendar=all_comp_calendar)
+    histories, _, _, _ = state
+
+    shown = 0
+    current_date = None
+
+    print("\nMatch Predictions")
+    print("=" * 80)
+    print("Confidence tiers: [HIGH] probability > 82%, [ELITE] probability > 88%")
+    print("=" * 80)
+
+    for ex in fixture_examples:
+        if shown >= args.limit: break
+        
+        m = ex.match
+        allowed_codes = ["E0", "D1", "SP1", "I1", "F1"]
+        if not single_match_mode and m.league_code not in allowed_codes:
+            continue
+            
+        if current_date != m.date.date():
+            current_date = m.date.date()
+            print(f"\n{m.date.strftime('%A, %Y-%m-%d')}")
+            print("-" * 80)
+
+        # Probabilities from model
+        res_probs = model.predict_result_proba(ex.features)
+        dnb_probs = model.predict_dnb_proba(ex.features)
+        lambdas = model.predict_goal_lambdas(ex.features)
+        
+        h_exp, a_expect = lambdas
+        matrix = get_score_matrix(h_exp, a_expect)
+        
+        # Calculate market probabilities - use the model's trained sub-model +
+        # Dixon-Coles-corrected blend (was: recomputed independently from the
+        # raw score matrix here, silently bypassing everything model.py
+        # trains for these markets - the StackingClassifier, calibration,
+        # and adaptive blending never actually reached this output).
+        prob_a, prob_d, prob_h = res_probs
+        prob_o15 = model.predict_market_proba("o15", ex.features)
+        prob_o25 = model.predict_market_proba("o25", ex.features)
+        prob_btts = model.predict_market_proba("btts", ex.features)
+        prob_h_score = model.predict_market_proba("h_score", ex.features)
+        prob_a_score = model.predict_market_proba("a_score", ex.features)
+
+        print(f"{m.home_team} vs {m.away_team}")
+
+        # Top 5 scorelines from the Poisson goal model
+        flat_matrix = [(h, a, matrix[h, a]) for h in range(7) for a in range(7)]
+        top_scores = sorted(flat_matrix, key=lambda x: x[2], reverse=True)[:5]
+        print("Top scorelines: " + ", ".join(f"{h}-{a} ({p*100:.1f}%)" for h, a, p in top_scores))
+
+        def tier(prob, elite=0.88, high=0.82):
+            return "[ELITE]" if prob > elite else ("[HIGH] " if prob > high else "       ")
+
+        def print_row(name, prob, elite=0.88):
+            print(f"  {tier(prob, elite)} {name:<28} {prob*100:>5.1f}%")
+
+        print("Result")
+        print_row("Home win", prob_h)
+        print_row("Draw", prob_d)
+        print_row("Away win", prob_a)
+        print("Result excluding draws")
+        print_row("Home win", dnb_probs, elite=0.75)
+        print_row("Away win", 1.0 - dnb_probs, elite=0.75)
+        print(f"Goals (expected: {h_exp:.2f} - {a_expect:.2f})")
+        print_row("Over 1.5", prob_o15)
+        print_row("Over 2.5", prob_o25)
+        print_row("Both teams score", prob_btts)
+        print_row(f"{m.home_team} score", prob_h_score)
+        print_row(f"{m.away_team} score", prob_a_score)
+
+        # Team specific notes
+        h_h = histories.get(m.home_team)
+        a_h = histories.get(m.away_team)
+        notes = []
+        if h_h and a_h:
+            h_s = h_h.snapshot(m.date)
+            a_s = a_h.snapshot(m.date)
+            if h_s['fatigue'] < 4: notes.append(f"rest advantage: {m.away_team}")
+            if a_s['fatigue'] < 4: notes.append(f"rest advantage: {m.home_team}")
+            if h_s['pts_gap_top'] < 3: notes.append(f"motivation: {m.home_team} (Title Race)")
+            if a_s['pts_gap_top'] < 3: notes.append(f"motivation: {m.away_team} (Title Race)")
+            if h_s['pts_gap_bott'] < 3: notes.append(f"motivation: {m.home_team} (Relegation Battle)")
+            if a_s['pts_gap_bott'] < 3: notes.append(f"motivation: {m.away_team} (Relegation Battle)")
+            
+            # Tournament context notes
+            if ex.features.get("is_knockout", 0) > 0.5: notes.append("🏆 Knockout Stage")
+            if ex.features.get("neutral_venue", 0) > 0.5: notes.append("🏟️ Neutral Venue")
+            if ex.features.get("tournament_importance", 1.0) > 1.2: notes.append("🔥 High Importance Match")
+            if ex.features.get("is_world_cup", 0) > 0.5: notes.append("🌍 World Cup Match")
+        
+        if notes: print(f"Notes: {' | '.join(notes)}")
+        print("-" * 80)
+        shown += 1
+
+if __name__ == "__main__":
+    main()

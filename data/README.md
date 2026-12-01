@@ -1,0 +1,25 @@
+# Data
+
+Raw data and trained models are not committed: the files are large and come from third-party
+sources with their own terms. Rebuild them locally with the scripts in `scripts/`:
+
+| Data | Source | Script |
+|---|---|---|
+| Match results (top-5 leagues) | football-data.co.uk, FBref | `scrape_fbref_soccerdata.py` |
+| Expected goals (xG, PPDA) | Understat | `download_understat_sfc.py`, `generate_historical_xg.py` |
+| Club Elo ratings | clubelo.com | `download_clubelo.py`, `scrape_clubelo_historical.py` |
+| Player / match ratings | SofaScore | `download_sofascore.py` |
+| Squad values and wages | Transfermarkt, Capology | `download_financials.py`, `aggregate_team_values.py` |
+| Enrichment merge | — | `enrich_data.py` |
+
+Expected layout after download:
+
+```
+data/club/top5/<league>/<season>.csv
+data/club/matches.csv
+data/club/historical_xg.csv
+data/club/elo/*.csv
+data/club/injuries.csv
+```
+
+`data/club/templates/` shows the column format of the optional enrichment files.

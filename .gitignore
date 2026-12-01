@@ -1,0 +1,21 @@
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+.env
+
+# Data and trained models are not committed (size + source licences); see data/README.md
+data/*
+!data/README.md
+!data/club/
+data/club/*
+!data/club/templates/
+models/
+*.pkl
+backtest_*report.json
+feature_importance.csv
+pruned_feature_names.txt
