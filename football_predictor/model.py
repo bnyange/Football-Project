@@ -187,8 +187,14 @@ class FootballModel:
             "a_o15":   {"n_estimators": 50, "max_depth": 4, "min_child_weight": 6,  "lr": 0.01},
         }
         self.sub_models = {m: None for m in self.markets}
+        # lbfgs, not saga: the blender's two inputs (classifier prob, Poisson
+        # prob) are highly collinear, and saga hit max_iter without
+        # converging, leaving run-to-run-random coefficients. With the
+        # time-respecting blend split this showed up as BTTS predicting ~70%
+        # against a ~56% base rate (test log-loss 0.738 vs 0.683). lbfgs
+        # converges in ~16 iterations to the proper solution.
         self.market_blenders = {
-            m: LogisticRegression(C=1.0, max_iter=10000, solver="saga")
+            m: LogisticRegression(C=1.0, max_iter=10000)
             for m in self.markets
         }
 
@@ -289,27 +295,34 @@ class FootballModel:
         if feature_names:
             self.feature_names = feature_names
 
-        from sklearn.model_selection import train_test_split
+        # Chronological splits (was: random train_test_split). A random split
+        # puts future matches into the training data for the blenders and
+        # the goal regressors' early-stopping set, so they learned from
+        # matches played *after* the ones they were tuned on - the same
+        # time leakage TimeSeriesSplit already guards against for
+        # calibration. Sorting by date and holding out the most recent slice
+        # keeps every split time-respecting.
+        examples = sorted(examples, key=lambda ex: ex.match.date)
 
         X = np.array([[ex.features[n] for n in self.feature_names] for ex in examples])
         weights = np.array([ex.weight for ex in examples])
-        y_res = self.label_encoder.fit_transform([ex.result_target for ex in examples])
+        self.label_encoder.fit([ex.result_target for ex in examples])
 
-        # Split: 90% train+ES, 10% blending
-        (X_train_full, X_blend,
-         weights_train_full, weights_blend,
-         examples_train_full, examples_blend) = train_test_split(
-            X, weights, examples, test_size=0.1, random_state=42
-        )
+        # Split: oldest 90% train+ES, most recent 10% blending
+        n_blend = max(1, int(round(len(examples) * 0.1)))
+        X_train_full, X_blend = X[:-n_blend], X[-n_blend:]
+        weights_train_full, weights_blend = weights[:-n_blend], weights[-n_blend:]
+        examples_train_full, examples_blend = examples[:-n_blend], examples[-n_blend:]
 
-        # Further split train_full for early-stopping eval set
+        # Early-stopping eval set = most recent ~11.1% of train_full
+        # (~10% of all data, same proportion as before)
         y_h_train = np.array([ex.match.home_goals for ex in examples_train_full])
         y_a_train = np.array([ex.match.away_goals for ex in examples_train_full])
-
-        X_tr, X_es, y_h_tr, y_h_es, y_a_tr, y_a_es, w_tr, w_es = train_test_split(
-            X_train_full, y_h_train, y_a_train, weights_train_full,
-            test_size=0.1111, random_state=42,
-        )
+        n_es = max(1, int(round(len(examples_train_full) * 0.1111)))
+        X_tr, X_es = X_train_full[:-n_es], X_train_full[-n_es:]
+        y_h_tr, y_h_es = y_h_train[:-n_es], y_h_train[-n_es:]
+        y_a_tr, y_a_es = y_a_train[:-n_es], y_a_train[-n_es:]
+        w_tr, w_es = weights_train_full[:-n_es], weights_train_full[-n_es:]
 
         # --- Result model ---
         print(f"🚀 Training Result Stacked Ensemble on {len(X_train_full)} matches...")
