@@ -23,19 +23,11 @@ def load_ss_rating_map() -> dict:
             ss_map[f"{r['date']}_{r['home_team']}"] = (r['home_rating'], r['away_rating'])
     return ss_map
 
-def load_xg_map() -> dict:
-    xg_map = {}
-    path = f"{CLUB_DATA_DIR}/historical_xg.csv"
-    if os.path.exists(path):
-        import pandas as pd
-        df = pd.read_csv(path)
-        for _, r in df.iterrows(): 
-            xg_map[f"{r['Date']}_{r['Team']}"] = {
-                "xg_for": r["xG_For"], "xg_ag": r["xG_Against"],
-                "deep_for": r["Deep_For"], "deep_ag": r["Deep_Against"],
-                "ppda": r["PPDA"], "opp_ppda": r["Opp_PPDA"]
-            }
-    return xg_map
+# Reuse train.py's loader so xG team-name fixes (_XG_TEAM_NAME_FIXES) apply
+# identically at prediction time. A separate copy here lacked those fixes,
+# so ~15% of xG rows silently fell back to defaults only at predict time
+# (train/serve skew).
+from train import load_xg_map
 
 def load_history_and_state(
     injuries_file: str | None,
@@ -263,8 +255,16 @@ def main():
         a_h = histories.get(m.away_team)
         notes = []
         if h_h and a_h:
-            h_s = h_h.snapshot(m.date)
-            a_s = a_h.snapshot(m.date)
+            # Pass the real league leader/bottom points (same season key as
+            # data.build_fixture_examples). Without them snapshot() defaults
+            # both to 0, so pts_gap_top was always 0 and every team was
+            # flagged "Title Race".
+            season = f"{m.date.year if m.date.month < 8 else m.date.year + 1}_{m.league_code}"
+            league_pts = [t.league_points for t in histories.values() if t.current_season == season]
+            leader_pts = max(league_pts) if league_pts else 0
+            bottom_pts = min(league_pts) if league_pts else 0
+            h_s = h_h.snapshot(m.date, leader_pts, bottom_pts)
+            a_s = a_h.snapshot(m.date, leader_pts, bottom_pts)
             if h_s['fatigue'] < 4: notes.append(f"rest advantage: {m.away_team}")
             if a_s['fatigue'] < 4: notes.append(f"rest advantage: {m.home_team}")
             if h_s['pts_gap_top'] < 3: notes.append(f"motivation: {m.home_team} (Title Race)")
