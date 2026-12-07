@@ -237,6 +237,10 @@ class MatchRow:
     group: str = ""
     round_number: int = 0
     has_shootout: int = 0
+    # Over/under 2.5 goals prices: bookmaker average and best price (pre-match,
+    # not closing). None when the source has no goal-line odds.
+    over25_odds: float | None = None; under25_odds: float | None = None
+    over25_best: float | None = None; under25_best: float | None = None
 
 @dataclass
 class Example:
@@ -774,6 +778,20 @@ def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
                     h_xg = _SOT_XG_PER_SHOT * float(r["HST"])
                 if a_xg is None and r.get("AST") not in (None, ""):
                     a_xg = _SOT_XG_PER_SHOT * float(r["AST"])
+                def _odds(*cols):
+                    for c in cols:
+                        v = r.get(c)
+                        if v not in (None, "", "NaN"):
+                            try:
+                                return float(v) if float(v) > 1.0 else None
+                            except ValueError:
+                                continue
+                    return None
+                # Newer files: Avg/Max; before 2019/20: BbAv/BbMx (Betbrain).
+                o25 = _odds("Avg>2.5", "BbAv>2.5", "B365>2.5", "P>2.5")
+                u25 = _odds("Avg<2.5", "BbAv<2.5", "B365<2.5", "P<2.5")
+                o25_best = _odds("Max>2.5", "BbMx>2.5") or o25
+                u25_best = _odds("Max<2.5", "BbMx<2.5") or u25
                 home_team_raw = r.get("HomeTeam") or r.get("Home Team") or r.get("home_team") or r.get("home team")
                 away_team_raw = r.get("AwayTeam") or r.get("Away Team") or r.get("away_team") or r.get("away team")
                 if not home_team_raw or not away_team_raw:
@@ -807,6 +825,7 @@ def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
                     group=str(r.get("group") or r.get("Group") or ""),
                     round_number=_parse_int(r.get("round_number") or r.get("Round Number")),
                     has_shootout=1 if _parse_bool(r.get("shootout")) else 0,
+                    over25_odds=o25, under25_odds=u25, over25_best=o25_best, under25_best=u25_best,
                 ))
             except: continue
     return matches

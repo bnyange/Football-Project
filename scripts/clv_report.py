@@ -35,6 +35,11 @@ def closing_lookup() -> dict:
                 close = {c: float(r[f"AvgC{c}"]) for c in "HDA"}
             except (KeyError, ValueError):
                 continue
+            try:
+                close_ou = {"O25": float(r["AvgC>2.5"]), "U25": float(r["AvgC<2.5"])}
+            except (KeyError, ValueError):
+                close_ou = None
+            over = int(r["FTHG"]) + int(r["FTAG"]) > 2
             d = None
             for fmt in ("%d/%m/%Y", "%d/%m/%y"):
                 try:
@@ -45,7 +50,8 @@ def closing_lookup() -> dict:
             if d is None:
                 continue
             out[(d, canonical_team_name(r["HomeTeam"]), canonical_team_name(r["AwayTeam"]))] = {
-                "result": r["FTR"], "close": close}
+                "result": r["FTR"], "close": close,
+                "close_ou": close_ou, "ou_result": "O25" if over else "U25"}
     return out
 
 
@@ -65,18 +71,21 @@ def main():
         (settled if hit else pending).append((b, hit))
 
     print(f"{'Date':10} {'Match':38} {'Pick':4} {'Odds':>5} {'Close':>5} {'CLV':>7}  Result   P/L")
-    tot_clv, tot_pl = 0.0, 0.0
+    tot_clv, tot_pl, n = 0.0, 0.0, 0
     for b, hit in settled:
         sel, odds = b["selection"], float(b["best_odds"])
-        close = hit["close"]
+        if sel in ("O25", "U25"):  # over/under 2.5 goals
+            close, won = hit["close_ou"], hit["ou_result"] == sel
+            if close is None:
+                pending.append((b, hit)); continue
+        else:
+            close, won = hit["close"], hit["result"] == sel
         fair = (1 / close[sel]) / sum(1 / v for v in close.values())
         clv = odds * fair - 1
-        won = hit["result"] == sel
         pl = odds - 1 if won else -1.0
-        tot_clv += clv; tot_pl += pl
+        tot_clv += clv; tot_pl += pl; n += 1
         print(f"{b['date']:10} {b['home'] + ' v ' + b['away']:38} {sel:4} {odds:5.2f} {close[sel]:5.2f} {clv:+7.1%}  {'won ' if won else 'lost'}  {pl:+5.2f}")
-    if settled:
-        n = len(settled)
+    if n:
         print(f"\nSettled bets: {n}   average CLV {tot_clv / n:+.2%}   P/L {tot_pl:+.2f} units (ROI {tot_pl / n:+.1%})")
         print("Judge the model by average CLV over 100+ bets; ROI needs many hundreds of bets to mean anything.")
     if pending:

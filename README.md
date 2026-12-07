@@ -114,6 +114,17 @@ Out of sample (2,325 top-five matches from July 2025, football-data.co.uk result
 The blend's margin over the market is small (95% bootstrap interval −0.0003 to +0.0025 per match),
 so judge it by closing-line value over 100+ logged bets, not by short-run profit.
 
+Markets and leagues tested the same way and found **not** to beat the bookmakers (Dec 2026):
+
+| Test (out of sample from July 2025) | Matches | Market | Model | Blend |
+|---|---|---|---|---|
+| 1X2, second divisions (`calibration_eval --test-leagues lower`) | 2,728 | 1.0339 | 1.0357 | 1.0341 |
+| Over/under 2.5, top five (`ou_eval`) | 2,325 | 0.6712 | 0.6775 | 0.6712 (w = 0) |
+| Over/under 2.5, second divisions (`ou_eval --test-leagues lower`) | 2,728 | 0.6838 | 0.6860 | 0.6838 (w = 0) |
+
+The over/under blend weight comes out at zero, so `predict.py` lists no over/under value bets
+unless a retrained model earns a weight of at least 0.05.
+
 ## Tech stack
 
 Python · pandas · NumPy · scikit-learn · XGBoost · Optuna · SciPy

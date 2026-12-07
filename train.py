@@ -204,7 +204,7 @@ def main():
     cal_ex = training_examples[-cal_n:]
     print(f"\n🚀 Calibration model for the betting blender (holding out the last {cal_n} matches)...")
     cal_model = FootballModel(feature_names=FEATURE_NAMES)
-    cal_model.fit(training_examples[:-cal_n], fit_markets=False)
+    cal_model.fit(training_examples[:-cal_n], fit_markets=True)  # markets needed for the over/under blend
     y_cal = cal_model.label_encoder.transform([ex.result_target for ex in cal_ex])
 
     # Final refit on all matches
@@ -216,6 +216,9 @@ def main():
         y_cal,
     )
     print(f"✅ Betting blender fit on {cal_n} out-of-sample matches: model weight {w:.2f}, market weight {1-w:.2f}")
+    y_over = np.array([int(ex.match.home_goals + ex.match.away_goals > 2) for ex in cal_ex])
+    w_ou = model.fit_ou_blender(cal_model.predict_o25_batch(cal_ex), FootballModel.o25_market_batch(cal_ex), y_over)
+    print(f"✅ Over/under 2.5 blender fit out of sample: model weight {w_ou:.2f}, market weight {1-w_ou:.2f}")
     model.save(model_out)
     print(f"\n✅ Model saved to {model_out}")
 

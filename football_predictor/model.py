@@ -472,10 +472,53 @@ class FootballModel:
         loss. One parameter, so it cannot overfit the way a full multinomial
         recalibrator on ~1.7k matches did (that version scored worse than the
         raw model out of sample)."""
-        grid = np.linspace(0.0, 1.0, 101)
-        losses = [-np.mean(np.log(self.log_pool(p_model, p_mkt, w)[np.arange(len(y)), y])) for w in grid]
-        self.bet_pool_w = float(grid[int(np.argmin(losses))])
+        self.bet_pool_w = self._fit_pool_weight(p_model, p_mkt, y)
         return self.bet_pool_w
+
+    @classmethod
+    def _fit_pool_weight(cls, p_model, p_mkt, y) -> float:
+        grid = np.linspace(0.0, 1.0, 101)
+        losses = [-np.mean(np.log(cls.log_pool(p_model, p_mkt, w)[np.arange(len(y)), y])) for w in grid]
+        return float(grid[int(np.argmin(losses))])
+
+    # --- Over/under 2.5 goals: same idea as the 1X2 blend -------------------
+    def predict_o25_batch(self, examples: list[Example]) -> np.ndarray:
+        """Model P(over 2.5 goals): sub-model + Dixon-Coles grid, through the
+        fitted market blender (identical to predict_market_proba("o25"))."""
+        X = np.array([[ex.features[n] for n in self.feature_names] for ex in examples])
+        class_prob = self.sub_models["o25"].predict_proba(X)[:, 1]
+        lam_h = np.maximum(0.1, self.home_goal_model.predict(X))
+        lam_a = np.maximum(0.1, self.away_goal_model.predict(X))
+        pois = np.array([_market_prob_from_pmf(_dc_joint_pmf(lh, la, self.rho), "o25") for lh, la in zip(lam_h, lam_a)])
+        return self.market_blenders["o25"].predict_proba(np.column_stack([class_prob, pois]))[:, 1]
+
+    @staticmethod
+    def o25_market_batch(examples: list[Example]) -> np.ndarray:
+        """Margin-free bookmaker P(over 2.5); NaN where the match has no goal-line odds."""
+        out = []
+        for ex in examples:
+            o, u = ex.match.over25_odds, ex.match.under25_odds
+            out.append((1 / o) / (1 / o + 1 / u) if o and u else np.nan)
+        return np.array(out)
+
+    @staticmethod
+    def _binary(p: np.ndarray) -> np.ndarray:
+        return np.column_stack([1 - p, p])
+
+    def fit_ou_blender(self, p_model, p_mkt, y_over) -> float:
+        """Model weight for the over/under 2.5 log pool, fit out of sample."""
+        ok = ~np.isnan(p_mkt)
+        self.ou_pool_w = self._fit_pool_weight(self._binary(p_model[ok]), self._binary(p_mkt[ok]), np.asarray(y_over)[ok])
+        return self.ou_pool_w
+
+    def predict_ou_bet_batch(self, examples: list[Example]) -> np.ndarray | None:
+        """Blended P(over 2.5); NaN without goal-line odds, None if no blender was fit."""
+        w = getattr(self, "ou_pool_w", None)
+        if w is None:
+            return None
+        p_mkt = self.o25_market_batch(examples)
+        p = self.log_pool(self._binary(self.predict_o25_batch(examples)), self._binary(np.nan_to_num(p_mkt, nan=0.5)), w)[:, 1]
+        return np.where(np.isnan(p_mkt), np.nan, p)
 
     def predict_bet_proba_batch(self, examples: list[Example]) -> np.ndarray | None:
         """Blended [A, D, H] for value-bet decisions; None if no blender was fit."""

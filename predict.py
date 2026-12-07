@@ -245,6 +245,7 @@ def main():
             return bool(args.odds)
         return not (m.home_odds == 2.0 and m.draw_odds == 3.0 and m.away_odds == 3.0)
     bet_probs = model.predict_bet_proba_batch(fixture_examples) if fixture_examples else None
+    ou_probs = model.predict_ou_bet_batch(fixture_examples) if fixture_examples else None
     if bet_probs is None:
         print("⚠️  This model has no betting blender (trained before it existed) - retrain to get value bets.")
     value_bets = []
@@ -328,6 +329,19 @@ def main():
         print(f"Goals (expected: {h_exp:.2f} - {a_expect:.2f})")
         print_row("Over 1.5", prob_o15)
         print_row("Over 2.5", prob_o25)
+        if ou_probs is not None and not np.isnan(ou_probs[i]):
+            p_over = float(ou_probs[i])
+            print(f"Betting view over/under 2.5 (blended)      Over {p_over*100:.1f}%  Under {(1-p_over)*100:.1f}%")
+            for label, code, p, avg_odds, best_odds in (
+                    ("Over 2.5", "O25", p_over, m.over25_odds, m.over25_best),
+                    ("Under 2.5", "U25", 1 - p_over, m.under25_odds, m.under25_best)):
+                odds = max(avg_odds or 0.0, best_odds or 0.0)
+                edge = p * odds - 1
+                # With a ~zero model weight the "blend" is just the market, so
+                # any edge would only be a stray best price - not a bet.
+                if (odds and edge >= args.min_edge and odds <= args.max_odds
+                        and getattr(model, "ou_pool_w", 0.0) >= 0.05):
+                    value_bets.append((edge, m, label, code, p, avg_odds, odds))
         print_row("Both teams score", prob_btts)
         print_row(f"{m.home_team} score", prob_h_score)
         print_row(f"{m.away_team} score", prob_a_score)
