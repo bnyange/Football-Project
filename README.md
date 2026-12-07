@@ -122,6 +122,10 @@ Markets and leagues tested the same way and found **not** to beat the bookmakers
 | Over/under 2.5, top five (`ou_eval`) | 2,325 | 0.6712 | 0.6775 | 0.6712 (w = 0) |
 | Over/under 2.5, second divisions (`ou_eval --test-leagues lower`) | 2,728 | 0.6838 | 0.6860 | 0.6838 (w = 0) |
 
+Real Understat xG (2017/18-2025/26, `scripts/download_understat_xg.py`, enabled with
+`FP_USE_UNDERSTAT=1`) also did not help: on 2025/26 the raw model scored 0.9768 with it vs 0.9763 with
+the shots-on-target proxy, and the blend 0.9757 vs 0.9751. The proxy stays the default.
+
 The over/under blend weight comes out at zero, so `predict.py` lists no over/under value bets
 unless a retrained model earns a weight of at least 0.05.
 
