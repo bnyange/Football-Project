@@ -50,9 +50,10 @@ WORLD_CUP_TEAM_MAPPING = {
     "Republic of Ireland": "Ireland",
 }
 
+# Closing-line features (close_imp_prob_h/a, close_drift_h/a) are deliberately
+# NOT model inputs: closing odds are only known at kick-off, so training on
+# them leaks information that is unavailable when a bet is placed.
 FEATURE_NAMES = [
-    "close_imp_prob_h",
-    "close_imp_prob_a",
     "imp_prob_a",
     "imp_prob_d",
     "imp_prob_h",
@@ -100,7 +101,6 @@ FEATURE_NAMES = [
     "h2h_goal_diff",
     "xg_volatility",
     "home_only_xg_strength",
-    "close_drift_a",
     "away_pts_gap_top",
     "elo_std_diff",
     "home_goal_rate",
@@ -126,7 +126,6 @@ FEATURE_NAMES = [
     "home_clean_sheet_rate",
     "away_clean_sheet_rate",
     "momentum_diff",
-    "close_drift_h",
     "away_goal_rate",
     "chaos_factor",
     "performance_diff",
@@ -703,14 +702,43 @@ def compute_h2h_features(home_team: str, away_team: str, h2h_history: dict, matc
 
     return {"h2h_home_win_rate": win_rate, "h2h_goal_diff": avg_gd, "h2h_recency": recency}
 
+# Second divisions can be loaded to give promoted teams a pre-promotion
+# history (Elo, form). Off by default: out of sample (2025-26 onwards) it did
+# not improve 1X2 log loss (0.9741 with vs 0.9739 without), most likely
+# because second-division Elo is on its own scale and overrates promoted
+# sides. Training and evaluation always stay on the top five leagues.
+TOP5_CODES = ("E0", "SP1", "D1", "I1", "F1")
+LOWER_DIVISION_CODES = ("E1", "SP2", "D2", "I2", "F2")
+
+def league_result_files(include_lower: bool = False) -> list[str]:
+    import glob
+    files = glob.glob(f"{CLUB_DATA_DIR}/top5/**/*.csv", recursive=True)
+    if include_lower:
+        files += glob.glob(f"{CLUB_DATA_DIR}/lower/**/*.csv", recursive=True)
+    return sorted(files)
+
+# Goals per shot on target, fitted on ~29k top-5 team-matches (2014-2026,
+# football-data.co.uk). Off-target shots added ~nothing (coef -0.02).
+_SOT_XG_PER_SHOT = 0.34
+
+def _open_csv_text(path: str):
+    """football-data.co.uk files before ~2021 are Latin-1, newer ones UTF-8."""
+    import io
+    raw = open(path, "rb").read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    return io.StringIO(text)
+
 def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
     matches = []
     if not os.path.exists(path): return []
-    with open(path, "r", encoding="utf-8-sig") as f:
+    with _open_csv_text(path) as f:
         for r in csv.DictReader(f):
             try:
                 def parse_date(value: str) -> datetime:
-                    for fmt in ("%d/%m/%Y %H:%M", "%d/%m/%Y", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                    for fmt in ("%d/%m/%Y %H:%M", "%d/%m/%Y", "%d/%m/%y", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
                         try:
                             return datetime.strptime(value, fmt)
                         except Exception:
@@ -738,6 +766,14 @@ def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
                 a_xg_raw = r.get("Away_xG")
                 h_xg = float(h_xg_raw) if h_xg_raw not in (None, "", "0", "0.0") else None
                 a_xg = float(a_xg_raw) if a_xg_raw not in (None, "", "0", "0.0") else None
+                # No sourced xG: fall back to a shots-on-target proxy so the
+                # rolling xG features carry signal instead of a constant 1.2.
+                # Used only to update team history after the match (never as
+                # a pre-match input for the match itself).
+                if h_xg is None and r.get("HST") not in (None, ""):
+                    h_xg = _SOT_XG_PER_SHOT * float(r["HST"])
+                if a_xg is None and r.get("AST") not in (None, ""):
+                    a_xg = _SOT_XG_PER_SHOT * float(r["AST"])
                 home_team_raw = r.get("HomeTeam") or r.get("Home Team") or r.get("home_team") or r.get("home team")
                 away_team_raw = r.get("AwayTeam") or r.get("Away Team") or r.get("away_team") or r.get("away team")
                 if not home_team_raw or not away_team_raw:

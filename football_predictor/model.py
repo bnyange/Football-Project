@@ -433,7 +433,60 @@ class FootballModel:
         X = np.array([[ex.features[n] for n in self.feature_names] for ex in examples])
         return self.result_model.predict_proba(X)
 
+    # -----------------------------------------------------------------------
+    # Betting probabilities: model blended with the market
+    # -----------------------------------------------------------------------
+    # Raw model-vs-odds "edges" were mostly calibration error (e.g. draws in
+    # games with a heavy favourite: ~22% predicted, ~12% observed), and out of
+    # sample the model is not sharper than the bookmaker average. Value bets
+    # therefore use a geometric pool of model and margin-free market, with the
+    # model's weight fit on predictions for matches the model did NOT train on
+    # (see train.py). Edges shrink by exactly as much as the data says the
+    # model deserves.
+    def predict_dc_result_proba_batch(self, examples: list[Example]) -> np.ndarray:
+        """[A, D, H] probabilities implied by the goal models' score grid."""
+        X = np.array([[ex.features[n] for n in self.feature_names] for ex in examples])
+        lam_h = np.maximum(0.1, self.home_goal_model.predict(X))
+        lam_a = np.maximum(0.1, self.away_goal_model.predict(X))
+        out = []
+        for lh, la in zip(lam_h, lam_a):
+            pmf = _dc_joint_pmf(lh, la, self.rho)
+            pmf = pmf / pmf.sum()
+            out.append([np.triu(pmf, 1).sum(), np.trace(pmf), np.tril(pmf, -1).sum()])
+        return np.array(out)
+
+    @staticmethod
+    def market_proba_batch(examples: list[Example]) -> np.ndarray:
+        """Margin-free bookmaker [A, D, H] from the pre-match (opening) odds."""
+        return np.array([[ex.features["imp_prob_a"], ex.features["imp_prob_d"], ex.features["imp_prob_h"]] for ex in examples])
+
+    @staticmethod
+    def log_pool(p_model, p_mkt, w: float) -> np.ndarray:
+        """Geometric blend p ~ p_model^w * p_mkt^(1-w), renormalised."""
+        lp = w * np.log(np.clip(p_model, 1e-6, 1.0)) + (1 - w) * np.log(np.clip(p_mkt, 1e-6, 1.0))
+        p = np.exp(lp - lp.max(axis=1, keepdims=True))
+        return p / p.sum(axis=1, keepdims=True)
+
+    def fit_bet_blender(self, p_model, p_mkt, y):
+        """Pick the model weight w in [0, 1] that minimises out-of-sample log
+        loss. One parameter, so it cannot overfit the way a full multinomial
+        recalibrator on ~1.7k matches did (that version scored worse than the
+        raw model out of sample)."""
+        grid = np.linspace(0.0, 1.0, 101)
+        losses = [-np.mean(np.log(self.log_pool(p_model, p_mkt, w)[np.arange(len(y)), y])) for w in grid]
+        self.bet_pool_w = float(grid[int(np.argmin(losses))])
+        return self.bet_pool_w
+
+    def predict_bet_proba_batch(self, examples: list[Example]) -> np.ndarray | None:
+        """Blended [A, D, H] for value-bet decisions; None if no blender was fit."""
+        w = getattr(self, "bet_pool_w", None)
+        if w is None:
+            return None
+        return self.log_pool(self.predict_result_proba_batch(examples), self.market_proba_batch(examples), w)
+
     def save(self, path: str):
+        import os
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "wb") as f:
             pickle.dump(self, f)
 

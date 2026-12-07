@@ -30,6 +30,7 @@ from football_predictor.data import (
     load_fbref_matches, load_dataset, build_examples,
     load_injury_impact, load_player_impact_deltas,
     load_all_competitions_calendar, CLUB_DATA_DIR, FEATURE_NAMES,
+    league_result_files, LOWER_DIVISION_CODES,
 )
 from football_predictor.model import (
     FootballModel, _dc_joint_pmf, _market_prob_from_pmf, _fit_dc_rho
@@ -51,19 +52,19 @@ SEASONS_INFO = [
     {"name": "2026/2027", "start": datetime(2026, 7, 1), "end": datetime(2027, 6, 30)},
 ]
 
-def load_all_matches():
+def load_all_matches(include_lower: bool = False):
     print("📂 Ingesting historical results and Top-5 league seasons...")
     history_matches = []
     if os.path.exists(f"{CLUB_DATA_DIR}/matches.csv"):
         history_matches = load_fbref_matches(f"{CLUB_DATA_DIR}/matches.csv")
 
     league_matches = []
-    for f in glob.glob(f"{CLUB_DATA_DIR}/top5/**/*.csv", recursive=True):
+    for f in league_result_files(include_lower):
         league_matches.extend(load_dataset(f))
 
     all_matches_map = {}
     for m in history_matches + league_matches:
-        if m.league_code in LEAGUE_MAP:
+        if m.league_code in LEAGUE_MAP or m.league_code in LOWER_DIVISION_CODES:
             all_matches_map[f"{m.date.strftime('%Y-%m-%d')}_{m.home_team}"] = m
 
     all_matches = sorted(list(all_matches_map.values()), key=lambda m: m.date)
