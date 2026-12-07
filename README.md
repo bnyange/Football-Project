@@ -89,6 +89,31 @@ Goals (expected: 1.83 - 1.02)
           Both teams score              53.2%
 ```
 
+## Value bets and closing-line tracking
+
+The raw model is not sharper than the bookmakers on its own, so its probabilities are never compared
+with odds directly. `predict.py` instead uses a **betting blend**, `model^w × market^(1−w)`, where the
+weight `w` is fit by `train.py` on predictions for a season the model did not train on. Edges are
+judged at the best price across bookmakers (`MaxH`/`MaxD`/`MaxA` in football-data.co.uk fixture
+files), and every value bet is appended to `data/club/bet_log.csv`.
+
+```bash
+python predict.py --fetch-live                 # upcoming fixtures, value bets logged
+python scripts/clv_report.py                   # after the games: closing-line value and P/L
+python -m scripts.calibration_eval             # out-of-sample check: model vs market vs blend
+```
+
+Out of sample (2,325 top-five matches from July 2025, football-data.co.uk results and odds only):
+
+| | 1X2 log loss |
+|---|---|
+| Bookmaker average (margin removed) | 0.9730 |
+| Raw model | 0.9739 |
+| Betting blend (w = 0.30) | **0.9719** |
+
+The blend's margin over the market is small (95% bootstrap interval −0.0003 to +0.0025 per match),
+so judge it by closing-line value over 100+ logged bets, not by short-run profit.
+
 ## Tech stack
 
 Python · pandas · NumPy · scikit-learn · XGBoost · Optuna · SciPy

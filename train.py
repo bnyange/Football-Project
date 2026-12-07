@@ -8,7 +8,7 @@ from football_predictor.data import (
     load_dataset, build_examples, MatchRow,
     load_injury_impact, load_player_impact_deltas,
     load_all_competitions_calendar, FEATURE_NAMES,
-    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR,
+    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR, league_result_files,
 )
 from football_predictor.model import FootballModel
 
@@ -83,7 +83,7 @@ def main():
 
     print("📂 Loading high-quality league matches from data/club/top5...")
     league_matches = []
-    league_files = glob.glob(f"{CLUB_DATA_DIR}/top5/**/*.csv", recursive=True)
+    league_files = league_result_files()
     for path in league_files:
         league_matches.extend(load_dataset(path))
 
@@ -132,9 +132,10 @@ def main():
         res_probs = model.result_model.predict_proba(X_test)
         res_preds = model.result_model.predict(X_test)
         
+        mkt_probs = FootballModel.market_proba_batch(test_ex)
         print("\n📊 Out-of-Sample Performance:")
-        print(f"  Result Winner Accuracy: {accuracy_score(y_test, res_preds)*100:.2f}%")
-        print(f"  Result Winner Log Loss: {log_loss(y_test, res_probs):.4f}")
+        print(f"  Result Winner Accuracy: {accuracy_score(y_test, res_preds)*100:.2f}%  (bookmakers {accuracy_score(y_test, mkt_probs.argmax(1))*100:.2f}%)")
+        print(f"  Result Winner Log Loss: {log_loss(y_test, res_probs):.4f}  (bookmakers {log_loss(y_test, mkt_probs, labels=[0, 1, 2]):.4f})")
         
         # Goal Accuracy Breakdown
         print("  Goal Markets Accuracy (All vs High Confidence):")
@@ -195,9 +196,26 @@ def main():
             print(f"  Home/Away (draws excluded) Accuracy: {accuracy_score(y_dnb, dnb_preds)*100:.2f}%")
             print(f"  Home/Away (draws excluded) Log Loss: {log_loss(y_dnb, dnb_probs):.4f}")
 
+    # Betting blender: must be fit on predictions for matches the model did
+    # not train on, otherwise it learns to trust an overfit model. Train a
+    # calibration model on everything except the most recent ~season, predict
+    # that season, and fit the blender on those out-of-sample predictions.
+    cal_n = min(1800, len(training_examples) // 4)
+    cal_ex = training_examples[-cal_n:]
+    print(f"\n🚀 Calibration model for the betting blender (holding out the last {cal_n} matches)...")
+    cal_model = FootballModel(feature_names=FEATURE_NAMES)
+    cal_model.fit(training_examples[:-cal_n], fit_markets=False)
+    y_cal = cal_model.label_encoder.transform([ex.result_target for ex in cal_ex])
+
     # Final refit on all matches
     print(f"\n🚀 Final refit on all {len(training_examples)} matches for production...")
     model.fit(training_examples)
+    w = model.fit_bet_blender(
+        cal_model.predict_result_proba_batch(cal_ex),
+        FootballModel.market_proba_batch(cal_ex),
+        y_cal,
+    )
+    print(f"✅ Betting blender fit on {cal_n} out-of-sample matches: model weight {w:.2f}, market weight {1-w:.2f}")
     model.save(model_out)
     print(f"\n✅ Model saved to {model_out}")
 

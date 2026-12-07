@@ -15,7 +15,9 @@ sources with their own terms. Rebuild them locally with the scripts in `scripts/
 Expected layout after download:
 
 ```
-data/club/top5/<league>/<season>.csv
+data/club/top5/<league>/<season>.csv      # football-data.co.uk mmz4281/<season>/<league>.csv
+data/club/lower/<league>/<season>.csv     # optional second divisions (E1, SP2, D2, I2, F2)
+data/club/bet_log.csv                     # written by predict.py, read by scripts/clv_report.py
 data/club/matches.csv
 data/club/historical_xg.csv
 data/club/elo/*.csv

@@ -10,7 +10,7 @@ from football_predictor.data import (
     load_dataset, build_fixture_examples, build_examples,
     load_injury_impact, load_player_impact_deltas,
     load_all_competitions_calendar,
-    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR,
+    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR, league_result_files,
 )
 from football_predictor.model import FootballModel
 
@@ -55,7 +55,7 @@ def load_history_and_state(
         history_matches = load_fbref_matches(f"{CLUB_DATA_DIR}/matches.csv")
 
     league_matches = []
-    league_files = glob.glob(f"{CLUB_DATA_DIR}/top5/**/*.csv", recursive=True)
+    league_files = league_result_files()
     for path in league_files:
         league_matches.extend(load_dataset(path))
     
@@ -80,6 +80,48 @@ def get_score_matrix(home_expectancy: float, away_expectancy: float, max_goals: 
             prob = poisson_probability(h, home_expectancy) * poisson_probability(a, away_expectancy)
             matrix[h, a] = prob
     return matrix
+
+def load_best_prices(fixtures_path: str | None) -> dict:
+    """Best price across bookmakers (MaxH/MaxD/MaxA) per fixture, if the file has them."""
+    import csv
+    from football_predictor.data import canonical_team_name, _open_csv_text
+    prices = {}
+    if not fixtures_path or not os.path.exists(fixtures_path):
+        return prices
+    for r in csv.DictReader(_open_csv_text(fixtures_path)):
+        try:
+            key = (canonical_team_name(r["HomeTeam"]), canonical_team_name(r["AwayTeam"]))
+            prices[key] = {c: float(r[f"Max{c}"]) for c in "HDA" if r.get(f"Max{c}")}
+        except (KeyError, ValueError):
+            continue
+    return prices
+
+def append_bet_log(path: str, value_bets: list) -> int:
+    """Append value bets (one row per selection, de-duplicated) for later CLV checks."""
+    import csv
+    fields = ["logged_at", "date", "league", "home", "away", "selection", "blend_prob",
+              "avg_odds", "best_odds", "edge"]
+    existing = set()
+    if os.path.exists(path):
+        with open(path, newline="") as f:
+            existing = {(r["date"], r["home"], r["away"], r["selection"]) for r in csv.DictReader(f)}
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    new_rows = []
+    for edge, m, label, code, p, avg_odds, odds in value_bets:
+        key = (m.date.strftime("%Y-%m-%d"), m.home_team, m.away_team, code)
+        if key in existing:
+            continue
+        new_rows.append({"logged_at": datetime.now().strftime("%Y-%m-%d %H:%M"), "date": key[0],
+                         "league": m.league_code, "home": m.home_team, "away": m.away_team, "selection": code,
+                         "blend_prob": f"{p:.4f}", "avg_odds": f"{avg_odds:.2f}", "best_odds": f"{odds:.2f}",
+                         "edge": f"{edge:.4f}"})
+    write_header = not os.path.exists(path)
+    with open(path, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if write_header:
+            w.writeheader()
+        w.writerows(new_rows)
+    return len(new_rows)
 
 def fetch_live_fixtures(dest_path: str = f"{CLUB_DATA_DIR}/fixtures_live.csv") -> str:
     import urllib.request
@@ -108,6 +150,11 @@ def main():
     parser.add_argument("--injuries-file", default=f"{CLUB_DATA_DIR}/injuries.csv")
     parser.add_argument("--history-file", default=None)
     parser.add_argument("--limit", type=int, default=100, help="Max fixtures to show")
+    parser.add_argument("--min-edge", type=float, default=0.03, help="Minimum blended edge to list a value bet (default 0.03)")
+    parser.add_argument("--max-odds", type=float, default=6.0, help="Ignore value bets above these odds (default 6.0)")
+    parser.add_argument("--bet-log", default=f"{CLUB_DATA_DIR}/bet_log.csv", help="CSV the value bets are appended to (for closing-line tracking)")
+    parser.add_argument("--no-log", action="store_true", help="Do not write value bets to the bet log")
+    parser.add_argument("--no-draw-bets", action="store_true", help="Leave draws out of the value-bet list")
     args = parser.parse_args()
 
     if args.model is None:
@@ -190,6 +237,19 @@ def main():
     fixture_examples = build_fixture_examples(fixtures, state, injury_data=injury_map, impact_data=impact_map, all_comp_calendar=all_comp_calendar)
     histories, _, _, _ = state
 
+    # Betting probabilities (model blended with the market, weight fit out of
+    # sample). Only meaningful when real bookmaker prices were supplied:
+    # load_dataset falls back to 2.0/3.0/3.0 when a fixture has no odds.
+    def has_real_odds(m) -> bool:
+        if single_match_mode:
+            return bool(args.odds)
+        return not (m.home_odds == 2.0 and m.draw_odds == 3.0 and m.away_odds == 3.0)
+    bet_probs = model.predict_bet_proba_batch(fixture_examples) if fixture_examples else None
+    if bet_probs is None:
+        print("⚠️  This model has no betting blender (trained before it existed) - retrain to get value bets.")
+    value_bets = []
+    best_prices = load_best_prices(args.fixtures) if not single_match_mode else {}
+
     shown = 0
     current_date = None
 
@@ -198,7 +258,7 @@ def main():
     print("Confidence tiers: [HIGH] probability > 82%, [ELITE] probability > 88%")
     print("=" * 80)
 
-    for ex in fixture_examples:
+    for i, ex in enumerate(fixture_examples):
         if shown >= args.limit: break
         
         m = ex.match
@@ -248,6 +308,20 @@ def main():
         print_row("Home win", prob_h)
         print_row("Draw", prob_d)
         print_row("Away win", prob_a)
+        if bet_probs is not None and has_real_odds(m):
+            b_a, b_d, b_h = bet_probs[i]
+            print(f"Betting view (model blended with market)   H {b_h*100:.1f}%  D {b_d*100:.1f}%  A {b_a*100:.1f}%")
+            best = best_prices.get((m.home_team, m.away_team), {})
+            outcomes = [("Home win", "H", b_h, m.home_odds), ("Away win", "A", b_a, m.away_odds)]
+            if not args.no_draw_bets:
+                outcomes.append(("Draw", "D", b_d, m.draw_odds))
+            for label, code, p, avg_odds in outcomes:
+                # Edge is judged at the best available price: shopping for the
+                # best bookmaker is worth a few % per bet on its own.
+                odds = max(avg_odds, best.get(code, 0.0))
+                edge = p * odds - 1
+                if edge >= args.min_edge and odds <= args.max_odds:
+                    value_bets.append((edge, m, label, code, p, avg_odds, odds))
         print("Result excluding draws")
         print_row("Home win", dnb_probs, elite=0.75)
         print_row("Away win", 1.0 - dnb_probs, elite=0.75)
@@ -267,10 +341,14 @@ def main():
             a_s = a_h.snapshot(m.date)
             if h_s['fatigue'] < 4: notes.append(f"rest advantage: {m.away_team}")
             if a_s['fatigue'] < 4: notes.append(f"rest advantage: {m.home_team}")
-            if h_s['pts_gap_top'] < 3: notes.append(f"motivation: {m.home_team} (Title Race)")
-            if a_s['pts_gap_top'] < 3: notes.append(f"motivation: {m.away_team} (Title Race)")
-            if h_s['pts_gap_bott'] < 3: notes.append(f"motivation: {m.home_team} (Relegation Battle)")
-            if a_s['pts_gap_bott'] < 3: notes.append(f"motivation: {m.away_team} (Relegation Battle)")
+            # Table gaps come from the fixture's features (snapshot() without
+            # leader/bottom points returns 0 gaps, which tagged every team as
+            # being in a title race).
+            f = ex.features
+            if f.get("home_pts_gap_top", 99) < 3: notes.append(f"motivation: {m.home_team} (Title Race)")
+            if f.get("away_pts_gap_top", 99) < 3: notes.append(f"motivation: {m.away_team} (Title Race)")
+            if f.get("home_pts_gap_bott", 99) < 3: notes.append(f"motivation: {m.home_team} (Relegation Battle)")
+            if f.get("away_pts_gap_bott", 99) < 3: notes.append(f"motivation: {m.away_team} (Relegation Battle)")
             
             # Tournament context notes
             if ex.features.get("is_knockout", 0) > 0.5: notes.append("🏆 Knockout Stage")
@@ -281,6 +359,21 @@ def main():
         if notes: print(f"Notes: {' | '.join(notes)}")
         print("-" * 80)
         shown += 1
+
+    if bet_probs is not None:
+        print(f"\nValue bets (blended edge >= {args.min_edge:.0%}, odds <= {args.max_odds:g}"
+              f"{', no draws' if args.no_draw_bets else ''})")
+        print("=" * 80)
+        if not value_bets:
+            print("None - the model does not disagree enough with the market on any fixture.")
+        for edge, m, label, code, p, avg_odds, odds in sorted(value_bets, key=lambda v: -v[0]):
+            print(f"  {m.date.strftime('%a %d %b')}  {m.home_team} vs {m.away_team:<18} {label:<9}"
+                  f" best {odds:<5.2f} (avg {avg_odds:<5.2f})  blend {p*100:4.1f}% vs {100/odds:4.1f}%  edge {edge*100:+.1f}%")
+        if value_bets and not args.no_log:
+            n_new = append_bet_log(args.bet_log, value_bets)
+            print(f"Logged {n_new} new bet(s) to {args.bet_log} - run scripts/clv_report.py after the games to check closing-line value.")
+        print("Blend = model^w x market^(1-w), w fit out of sample. Out of sample (2025-26 on) the blend beat the bookmaker\n"
+              "average on log loss by a small, borderline-significant margin; edges are thin, so take the best price available.")
 
 if __name__ == "__main__":
     main()
