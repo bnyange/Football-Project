@@ -129,6 +129,59 @@ the shots-on-target proxy, and the blend 0.9757 vs 0.9751. The proxy stays the d
 The over/under blend weight comes out at zero, so `predict.py` lists no over/under value bets
 unless a retrained model earns a weight of at least 0.05.
 
+### Live prices from The Odds API
+
+football-data.co.uk's fixture file carries only a handful of bookmakers and no closing prices until
+after the weekend. [The Odds API](https://the-odds-api.com) fills both gaps. It is used for prices
+only and never as a model feature:
+
+```bash
+export ODDS_API_KEY=...                        # key from the-odds-api.com (free plan available)
+python scripts/odds_snapshot.py --check        # confirm the league keys (free)
+python predict.py --fetch-live --odds-api      # edges judged at the best price across UK/EU books
+python scripts/odds_snapshot.py                # run shortly before kick-off: saves closing odds
+python scripts/clv_report.py                   # CLV from football-data, else from the snapshot
+```
+
+- `predict.py --odds-api` prints the best price per outcome and the bookmaker offering it, and logs
+  that bookmaker in `best_book`. Raw responses are kept in `data/club/odds_snapshots/`.
+- `odds_snapshot.py` keeps one row per match in `data/club/odds_closing.csv` and only updates matches
+  that have not kicked off, so the last run before kick-off is the closing line. `--btts` also saves
+  both-teams-to-score odds (one extra request per match) so that market can be tested later.
+- Cost: markets × regions credits per league, so 4 per league with the defaults (`h2h,totals` over
+  `uk,eu`). `--odds-regions uk` halves it.
+
+### Second divisions
+
+`predict.py` also predicts the Championship, Segunda, 2. Bundesliga, Serie B and Ligue 2 when the
+fixture file has them, using a separate model trained on all ten leagues:
+
+```bash
+python train.py --with-lower                   # saves models/club/model_lower.pkl
+```
+
+No value bets are listed for these leagues, because the blend did not beat the market there out of
+sample (table above). `--no-lower` skips them.
+
+### Goalscorers
+
+`predict.py --scorers` lists each team's likeliest anytime goalscorers. The team's expected goals are
+shared out by each player's recent shots and expected minutes, with penalties going to the usual taker.
+`--lineups` uses ESPN's confirmed XIs, usually out about an hour before kick-off.
+
+```bash
+python scripts/refresh.py                      # results, fixtures and player data, all ten leagues
+python predict.py --fixtures data/club/fixtures_live.csv --scorers --lineups
+python scripts/scorer_backtest.py              # out-of-sample check
+```
+
+Weights were tuned on January-June 2026 and tested on 2026/27 (724 top-five matches, team goals taken
+from pre-match odds): log loss 0.1887 the day before and 0.1807 with the XI known, vs 0.1988 for a
+past-goals-only baseline. Players rated 20-30% scored 23.8% of the time. With the same weights the
+second divisions (931 matches) gave 0.1871 and 0.1799, vs 0.1994 for the baseline. `refresh.py` also fills in finished games
+football-data.co.uk has not published yet, using ESPN scores and shots. The probabilities have not
+been compared with bookmakers' scorer odds. ESPN's API is unofficial and may change.
+
 ## Tech stack
 
 Python · pandas · NumPy · scikit-learn · XGBoost · Optuna · SciPy

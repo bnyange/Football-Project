@@ -8,7 +8,7 @@ from football_predictor.data import (
     load_dataset, build_examples, MatchRow,
     load_injury_impact, load_player_impact_deltas,
     load_all_competitions_calendar, FEATURE_NAMES,
-    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR, league_result_files,
+    CLUB_DATA_DIR, INTERNATIONAL_DATA_DIR, league_result_files, TOP5_CODES, LOWER_DIVISION_CODES,
 )
 from football_predictor.model import FootballModel
 
@@ -65,15 +65,20 @@ def main():
     parser.add_argument("--data-file", default=None)
     parser.add_argument("--history-file", default=None)
     parser.add_argument("--model-out", default=None)
+    parser.add_argument("--with-lower", action="store_true",
+                        help="also load and train on the second divisions (E1, SP2, D2, I2, F2); "
+                             "saves to models/club/model_lower.pkl unless --model-out is given")
     args = parser.parse_args()
 
     data_file = args.data_file or f"{CLUB_DATA_DIR}/matches.csv"
     history_file = args.history_file or data_file
-    model_out = args.model_out or "models/club/model.pkl"
+    model_out = args.model_out or ("models/club/model_lower.pkl" if args.with_lower else "models/club/model.pkl")
+    train_codes = list(TOP5_CODES) + (list(LOWER_DIVISION_CODES) if args.with_lower else [])
 
     if not os.path.exists(data_file):
-        print(f"data file not found: {data_file}")
-        return
+        # Optional FBref all-competitions file: only feeds the fixture-congestion
+        # calendar. predict.py runs without it, so training can too.
+        print(f"⚠️  {data_file} not found - training without the all-competitions calendar.")
 
     print("📂 Loading League matches for history building...")
     history_matches = []
@@ -83,7 +88,7 @@ def main():
 
     print("📂 Loading high-quality league matches from data/club/top5...")
     league_matches = []
-    league_files = league_result_files()
+    league_files = league_result_files(include_lower=args.with_lower)
     for path in league_files:
         league_matches.extend(load_dataset(path))
 
@@ -102,7 +107,8 @@ def main():
     
     examples, state = build_examples(all_matches, xg_data=xg_map, ss_ratings=ss_map, injury_data=inj_map, impact_data=imp_map, all_comp_calendar=calendar)
 
-    training_examples = [ex for ex in examples if ex.match.league_code in ["E0", "D1", "SP1", "I1", "F1"]]
+    training_examples = [ex for ex in examples if ex.match.league_code in train_codes
+                         and ex.result_target in ("H", "D", "A")]  # skip abandoned matches with no score
     print(f"✨ Training on {len(training_examples)} high-quality league examples.")
 
     if len(training_examples) < 2:
