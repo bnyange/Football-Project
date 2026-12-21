@@ -17,7 +17,11 @@ Expected layout after download:
 ```
 data/club/top5/<league>/<season>.csv      # football-data.co.uk mmz4281/<season>/<league>.csv
 data/club/lower/<league>/<season>.csv     # optional second divisions (E1, SP2, D2, I2, F2)
+data/club/xg/understat/<league>/<season>.csv  # Understat xG 2017/18-2025/26 via xgtables.io (scripts/download_understat_xg.py)
 data/club/bet_log.csv                     # written by predict.py, read by scripts/clv_report.py
+data/club/players/<league>/<season>.csv   # player-match stats from scripts/download_espn_players.py (ESPN)
+data/club/odds_closing.csv                # pre-kick-off odds from scripts/odds_snapshot.py (The Odds API)
+data/club/odds_snapshots/*.json           # raw Odds API responses saved by predict.py --odds-api and odds_snapshot.py
 data/club/matches.csv
 data/club/historical_xg.csv
 data/club/elo/*.csv

@@ -237,6 +237,10 @@ class MatchRow:
     group: str = ""
     round_number: int = 0
     has_shootout: int = 0
+    # Over/under 2.5 goals prices: bookmaker average and best price (pre-match,
+    # not closing). None when the source has no goal-line odds.
+    over25_odds: float | None = None; under25_odds: float | None = None
+    over25_best: float | None = None; under25_best: float | None = None
 
 @dataclass
 class Example:
@@ -731,6 +735,58 @@ def _open_csv_text(path: str):
         text = raw.decode("latin-1")
     return io.StringIO(text)
 
+# ---------------------------------------------------------------------------
+# Understat xG (2017/18-2025/26 top five), from the archive at xgtables.io
+# (scripts/download_understat_xg.py). Figures are Understat's.
+# ---------------------------------------------------------------------------
+UNDERSTAT_XG_DIR = f"{CLUB_DATA_DIR}/xg/understat"
+_UNDERSTAT_NAMES = {  # Understat spelling -> football-data.co.uk spelling
+    "Arminia Bielefeld": "Bielefeld", "Borussia M.Gladbach": "M'gladbach", "Celta Vigo": "Celta",
+    "Clermont Foot": "Clermont", "Deportivo La Coruna": "La Coruna", "Espanyol": "Espanol",
+    "FC Cologne": "FC Koln", "FC Heidenheim": "Heidenheim", "Fortuna Duesseldorf": "Fortuna Dusseldorf",
+    "Greuther Fuerth": "Greuther Furth", "Hamburger SV": "Hamburg", "Hannover 96": "Hannover",
+    "Hertha Berlin": "Hertha", "Mainz 05": "Mainz", "Nottingham Forest": "Nott'm Forest",
+    "Nuernberg": "Nurnberg", "Parma Calcio 1913": "Parma", "RasenBallsport Leipzig": "RB Leipzig",
+    "Rayo Vallecano": "Vallecano", "Real Oviedo": "Oviedo", "SD Huesca": "Huesca", "SPAL 2013": "Spal",
+    "Saint-Etienne": "St Etienne", "St. Pauli": "St Pauli", "West Bromwich Albion": "West Brom",
+}
+_understat_cache: dict | None = None
+
+def understat_xg_lookup() -> dict:
+    """(date, home, away) -> (home_xg, away_xg). Opt-in: empty unless
+    FP_USE_UNDERSTAT=1. Out of sample (Dec 2026) real Understat xG did not beat
+    the shots-on-target proxy (1X2 log loss 0.9768 vs 0.9763 on 2025/26, blend
+    0.9757 vs 0.9751), and the archive stops at 2025/26, so the proxy stays the
+    default."""
+    global _understat_cache
+    if os.environ.get("FP_USE_UNDERSTAT") != "1":
+        return {}
+    if _understat_cache is None:
+        import glob
+        _understat_cache = {}
+        for path in glob.glob(f"{UNDERSTAT_XG_DIR}/*/*.csv"):
+            with open(path, newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    if r.get("totals_unreliable") == "true" or not r.get("home_xg"):
+                        continue
+                    try:
+                        d = datetime.strptime(r["date"], "%Y-%m-%d").date()
+                        h = canonical_team_name(_UNDERSTAT_NAMES.get(r["home"], r["home"]))
+                        a = canonical_team_name(_UNDERSTAT_NAMES.get(r["away"], r["away"]))
+                        _understat_cache[(d, h, a)] = (float(r["home_xg"]), float(r["away_xg"]))
+                    except (KeyError, ValueError):
+                        continue
+    return _understat_cache
+
+def _understat_xg_for(lookup: dict, date: datetime, home: str, away: str):
+    from datetime import timedelta
+    d = date.date()
+    for delta in (0, -1, 1):  # kick-off dates can differ by a day across time zones
+        hit = lookup.get((d + timedelta(days=delta), home, away))
+        if hit:
+            return hit
+    return None
+
 def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
     matches = []
     if not os.path.exists(path): return []
@@ -774,6 +830,20 @@ def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
                     h_xg = _SOT_XG_PER_SHOT * float(r["HST"])
                 if a_xg is None and r.get("AST") not in (None, ""):
                     a_xg = _SOT_XG_PER_SHOT * float(r["AST"])
+                def _odds(*cols):
+                    for c in cols:
+                        v = r.get(c)
+                        if v not in (None, "", "NaN"):
+                            try:
+                                return float(v) if float(v) > 1.0 else None
+                            except ValueError:
+                                continue
+                    return None
+                # Newer files: Avg/Max; before 2019/20: BbAv/BbMx (Betbrain).
+                o25 = _odds("Avg>2.5", "BbAv>2.5", "B365>2.5", "P>2.5")
+                u25 = _odds("Avg<2.5", "BbAv<2.5", "B365<2.5", "P<2.5")
+                o25_best = _odds("Max>2.5", "BbMx>2.5") or o25
+                u25_best = _odds("Max<2.5", "BbMx<2.5") or u25
                 home_team_raw = r.get("HomeTeam") or r.get("Home Team") or r.get("home_team") or r.get("home team")
                 away_team_raw = r.get("AwayTeam") or r.get("Away Team") or r.get("away_team") or r.get("away team")
                 if not home_team_raw or not away_team_raw:
@@ -807,8 +877,17 @@ def load_dataset(path: str, default_league_code: str = "E0") -> list[MatchRow]:
                     group=str(r.get("group") or r.get("Group") or ""),
                     round_number=_parse_int(r.get("round_number") or r.get("Round Number")),
                     has_shootout=1 if _parse_bool(r.get("shootout")) else 0,
+                    over25_odds=o25, under25_odds=u25, over25_best=o25_best, under25_best=u25_best,
                 ))
             except: continue
+    # Real Understat xG replaces the shots-on-target proxy where available.
+    # Like the proxy, it only updates team history after the match.
+    lookup = understat_xg_lookup()
+    if lookup:
+        for m in matches:
+            hit = _understat_xg_for(lookup, m.date, m.home_team, m.away_team)
+            if hit:
+                m.home_xg, m.away_xg = hit
     return matches
 
 _COMP_TO_LEAGUE_CODE = {name: code for code, name in TOP_FIVE_LEAGUES.items()}
